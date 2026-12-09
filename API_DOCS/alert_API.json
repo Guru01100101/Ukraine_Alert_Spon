@@ -1,5 +1,5 @@
 {
-  "openapi": "3.0.1",
+  "openapi": "3.0.4",
   "info": {
     "title": "Ukraine Alert API",
     "contact": {
@@ -17,7 +17,7 @@
         "summary": "Області, регіони та громади з тривогами",
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "OK",
             "content": {
               "application/json": {
                 "schema": {
@@ -51,7 +51,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "OK",
             "content": {
               "application/json": {
                 "schema": {
@@ -84,7 +84,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "OK",
             "content": {
               "application/json": {
                 "schema": {
@@ -116,7 +116,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "OK",
             "content": {
               "application/json": {
                 "schema": {
@@ -139,7 +139,7 @@
         "summary": "Перевірка номеру останньої дії. Використовувати для перевірки необхідності оновлювати дані",
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "OK",
             "content": {
               "application/json": {
                 "schema": {
@@ -159,7 +159,7 @@
         "summary": "Повертає список усіх областей, регіонів та міст",
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "OK",
             "content": {
               "application/json": {
                 "schema": {
@@ -177,6 +177,7 @@
           "WebHook"
         ],
         "summary": "Підписка на WebHook про нові сирени та їх відбій. У вебхукі відпрявляється подія тривоги/відбою (приклад в відповіді \"200\")",
+        "description": "Інструкція з перевірки підпису webhook: <a href=\"/webhook-signature-validation.html\" target=\"_blank\">/webhook-signature-validation.html</a>\nСтруктура та логіка webhook-повідомлення: <a href=\"/webhook-message-model.html\" target=\"_blank\">/webhook-message-model.html</a>",
         "requestBody": {
           "content": {
             "application/json": {
@@ -198,21 +199,21 @@
         },
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "OK",
             "content": {
               "text/plain": {
                 "schema": {
-                  "$ref": "#/components/schemas/AlertRegionModel"
+                  "$ref": "#/components/schemas/WebHookMessageModel"
                 }
               },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AlertRegionModel"
+                  "$ref": "#/components/schemas/WebHookMessageModel"
                 }
               },
               "text/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AlertRegionModel"
+                  "$ref": "#/components/schemas/WebHookMessageModel"
                 }
               }
             }
@@ -224,6 +225,7 @@
           "WebHook"
         ],
         "summary": "Оновлення WebHook посилання про нові сирени та їх відбій",
+        "description": "Інструкція з перевірки підпису webhook: <a href=\"/webhook-signature-validation.html\" target=\"_blank\">/webhook-signature-validation.html</a>\nСтруктура та логіка webhook-повідомлення: <a href=\"/webhook-message-model.html\" target=\"_blank\">/webhook-message-model.html</a>",
         "requestBody": {
           "content": {
             "application/json": {
@@ -245,7 +247,24 @@
         },
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "OK",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebHookMessageModel"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebHookMessageModel"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebHookMessageModel"
+                }
+              }
+            }
           }
         }
       },
@@ -275,7 +294,7 @@
         },
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "OK"
           }
         }
       }
@@ -299,6 +318,13 @@
           "lastUpdate": {
             "type": "string",
             "format": "date-time"
+          },
+          "activeAlertLevels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertLevelWithReason"
+            },
+            "nullable": true
           }
         },
         "additionalProperties": false
@@ -323,13 +349,56 @@
             "format": "date-time"
           },
           "duration": {
-            "$ref": "#/components/schemas/TimeSpan"
+            "type": "string",
+            "format": "date-span"
           },
           "alertType": {
             "$ref": "#/components/schemas/AlertType"
           },
           "isContinue": {
             "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "AlertLevel": {
+        "enum": [
+          "Red",
+          "Yellow"
+        ],
+        "type": "string"
+      },
+      "AlertLevelWithReason": {
+        "type": "object",
+        "properties": {
+          "alertLevel": {
+            "$ref": "#/components/schemas/AlertLevel"
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": false
+      },
+      "AlertLevelWithReasonWebhook": {
+        "type": "object",
+        "properties": {
+          "alertLevel": {
+            "type": "string",
+            "nullable": true
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
           }
         },
         "additionalProperties": false
@@ -405,7 +474,8 @@
             "format": "date-time"
           },
           "duration": {
-            "$ref": "#/components/schemas/TimeSpan"
+            "type": "string",
+            "format": "date-span"
           },
           "alertType": {
             "$ref": "#/components/schemas/AlertType"
@@ -441,19 +511,6 @@
         },
         "additionalProperties": false
       },
-      "RegionsViewModel": {
-        "type": "object",
-        "properties": {
-          "states": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/RegionViewModel"
-            },
-            "nullable": true
-          }
-        },
-        "additionalProperties": false
-      },
       "RegionViewModel": {
         "type": "object",
         "properties": {
@@ -478,57 +535,62 @@
         },
         "additionalProperties": false
       },
-      "TimeSpan": {
+      "RegionsViewModel": {
         "type": "object",
         "properties": {
-          "ticks": {
-            "type": "integer",
-            "format": "int64"
+          "states": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RegionViewModel"
+            },
+            "nullable": true
+          }
+        },
+        "additionalProperties": false
+      },
+      "WebHookMessageModel": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "nullable": true
           },
-          "days": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "hours": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "milliseconds": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "minutes": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "seconds": {
+          "regionId": {
             "type": "integer",
             "format": "int32"
           },
-          "totalDays": {
-            "type": "number",
-            "format": "double",
-            "readOnly": true
+          "alarmType": {
+            "type": "string",
+            "nullable": true
           },
-          "totalHours": {
-            "type": "number",
-            "format": "double",
-            "readOnly": true
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
           },
-          "totalMilliseconds": {
-            "type": "number",
-            "format": "double",
-            "readOnly": true
+          "alertLevel": {
+            "type": "string",
+            "nullable": true
           },
-          "totalMinutes": {
-            "type": "number",
-            "format": "double",
-            "readOnly": true
+          "reason": {
+            "type": "string",
+            "nullable": true
           },
-          "totalSeconds": {
-            "type": "number",
-            "format": "double",
-            "readOnly": true
+          "activeAlertLevels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertLevelWithReasonWebhook"
+            },
+            "nullable": true
+          }
+        },
+        "additionalProperties": false
+      },
+      "WebHookModel": {
+        "type": "object",
+        "properties": {
+          "webHookUrl": {
+            "type": "string",
+            "nullable": true
           }
         },
         "additionalProperties": false
@@ -543,16 +605,6 @@
           "Null"
         ],
         "type": "string"
-      },
-      "WebHookModel": {
-        "type": "object",
-        "properties": {
-          "webHookUrl": {
-            "type": "string",
-            "nullable": true
-          }
-        },
-        "additionalProperties": false
       }
     },
     "securitySchemes": {
@@ -567,6 +619,17 @@
   "security": [
     {
       "Token": [ ]
+    }
+  ],
+  "tags": [
+    {
+      "name": "Alerts"
+    },
+    {
+      "name": "Regions"
+    },
+    {
+      "name": "WebHook"
     }
   ]
 }

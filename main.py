@@ -11,13 +11,12 @@ from logging.handlers import RotatingFileHandler
 
 
 # Завантаження змінних оточення з .env файлу
-base_dir = os.path.dirname(os.path.abspath(__file__))
-env_path = os.path.join(base_dir, '.env')
-if os.path.exists(env_path):
+BASE_DIR = Path(__file__).resolve().parent
+env_path = BASE_DIR / ".env"
+if env_path.exists():
     load_dotenv(dotenv_path=env_path)
 else:
     logging.warning("⚠️ .env файл не знайдено, використовуються значення за замовчуванням.")
-    # print("⚠️ .env файл не знайдено, використовуються значення за замовчуванням.")
     print("Щоб створити .env файл, скопіюйте .env.example і налаштуйте змінні.")
 
 ALERT_TOKEN = os.getenv("ALERT_TOKEN")
@@ -28,49 +27,96 @@ SPON_PASSWORD = os.getenv("SPON_PASSWORD", "admin")  # Наразі не вик�
 FILE_ON = os.getenv("FILE_ON", "START_ALARM.mp3")
 FILE_OFF = os.getenv("FILE_OFF", "END_ALARM.mp3")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "30"))
+LOG_MAX_LINES = int(os.getenv("LOG_MAX_LINES") or "1000")
+LOG_BACKUP_COUNT = 2
+
+# Тривалість (сек), яка використовується, якщо SPON не повернув тривалість файлу
+FALLBACK_AUDIO_DURATION = 15
 
 ALERT_API_URL = "https://api.ukrainealarm.com/api/v3"
 SPON_BASE_URL = f"http://{SPON_IP}"
-STATE_FILE = Path("alert_state.json")
+
+
+def _resolve_path(value: Optional[str], default: str) -> Path:
+    """Порожнє значення -> default. Відносний шлях рахується від папки скрипта, ~ розгортається."""
+    p = Path(value or default).expanduser()
+    return p if p.is_absolute() else BASE_DIR / p
+
+
+DATA_DIR = _resolve_path(os.getenv("DATA_DIR"), "data")
+LOG_DIR = _resolve_path(os.getenv("LOG_DIR"), "log")
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+STATE_FILE = DATA_DIR / "alert_state.json"
+LOG_FILE_INFO = LOG_DIR / "alert_info.log"
+LOG_FILE_ERROR = LOG_DIR / "alert_error.log"
+
+
+class LineRotatingFileHandler(RotatingFileHandler):
+    """Ротація лог-файлу після досягнення max_lines рядків (max_lines <= 0 — без ротації)."""
+
+    def __init__(self, filename, max_lines: int, backupCount: int = 0, encoding: Optional[str] = None):
+        super().__init__(filename, maxBytes=0, backupCount=backupCount, encoding=encoding)
+        self.max_lines = max_lines
+        self._lines = self._count_existing_lines()
+
+    def _count_existing_lines(self) -> int:
+        try:
+            with open(self.baseFilename, "rb") as f:
+                return sum(1 for _ in f)
+        except FileNotFoundError:
+            return 0
+
+    def shouldRollover(self, record) -> bool:
+        return self.max_lines > 0 and self._lines >= self.max_lines
+
+    def doRollover(self):
+        super().doRollover()
+        self._lines = 0
+
+    def emit(self, record):
+        super().emit(record)
+        self._lines += self.format(record).count("\n") + 1
+
 
 # --- Налаштування логування ---
-# LOG_FILE = "alert_monitor.log"
-# logging.basicConfig(
-#     level=logging.INFO,
-#     format="%(asctime)s [%(levelname)s] %(message)s",
-#     datefmt="%d.%m.%Y %H:%M:%S",
-#     handlers=[
-#         logging.FileHandler(LOG_FILE, mode='a', encoding='utf-8'),
-#         logging.StreamHandler()
-#     ]
-# )
-
-LOG_FILE_INFO = "alert_info.log"
-LOG_FILE_ERROR = "alert_error.log"
-
-# Налаштування логування для INFO+ рівня
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
+log_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%d.%m.%Y %H:%M:%S")
 
-info_handler = RotatingFileHandler(LOG_FILE_INFO, maxBytes=5*1024*1024, backupCount=2, encoding='utf-8')
+# Файл для INFO+ рівня
+info_handler = LineRotatingFileHandler(LOG_FILE_INFO, max_lines=LOG_MAX_LINES, backupCount=LOG_BACKUP_COUNT, encoding="utf-8")
 info_handler.setLevel(logging.INFO)
-info_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%d.%m.%Y %H:%M:%S")
-info_handler.setFormatter(info_formatter)
+info_handler.setFormatter(log_formatter)
 
-# Налаштування логування для ERROR+ рівня
-error_handler = logging.FileHandler(LOG_FILE_ERROR, encoding='utf-8')
+# Файл для ERROR+ рівня
+error_handler = LineRotatingFileHandler(LOG_FILE_ERROR, max_lines=LOG_MAX_LINES, backupCount=LOG_BACKUP_COUNT, encoding="utf-8")
 error_handler.setLevel(logging.ERROR)
-error_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%d.%m.%Y %H:%M:%S")
-error_handler.setFormatter(error_formatter)
+error_handler.setFormatter(log_formatter)
 
-# Консольний хендлер для INFO і вище рівнів
+# Консоль для INFO+ рівня
 console_handler = logging.StreamHandler()
 console_handler.setLevel(logging.INFO)
-console_handler.setFormatter(info_formatter)
+console_handler.setFormatter(log_formatter)
 
 logger.addHandler(info_handler)
 logger.addHandler(error_handler)
 logger.addHandler(console_handler)
+
+
+def _migrate_legacy_state():
+    """Переносить alert_state.json зі старого розташування (папка скрипта / поточна директорія) у DATA_DIR."""
+    if STATE_FILE.exists():
+        return
+    for legacy in (BASE_DIR / "alert_state.json", Path.cwd() / "alert_state.json"):
+        if legacy.exists() and legacy.resolve() != STATE_FILE.resolve():
+            legacy.replace(STATE_FILE)
+            logging.info(f"📦 Файл стану перенесено: {legacy} → {STATE_FILE}")
+            return
+
+
+_migrate_legacy_state()
 # -----------------------------
 
 
@@ -92,16 +138,32 @@ class AlertMonitor:
                     state = json.load(f)
                     if "main_trigger" not in state:
                         state["main_trigger"] = False
-                    return state
+                    return self._sync_regions(state)
             except Exception as e:
                 logging.warning(f"⚠️ Помилка читання файлу стану: {e}. Ініціалізація нового стану.")
                 # print(f"⚠️ Помилка читання файлу стану: {e}.")
         return {
             "last_action_index": 0,
-            "regions": {str(region_id): {"alert_status": False, "last_update": None, "active_task_id": None} for region_id in REGION_IDS},
+            "regions": {str(region_id): self._new_region_state() for region_id in REGION_IDS},
             "first_run": True,
             "main_trigger": False
         }
+
+    @staticmethod
+    def _new_region_state() -> Dict:
+        return {"alert_status": False, "last_update": None, "active_task_id": None}
+
+    def _sync_regions(self, state: Dict) -> Dict:
+        """Узгоджує регіони у збереженому стані зі списком REGION_ID з .env."""
+        regions = state.setdefault("regions", {})
+        wanted = {str(r) for r in REGION_IDS}
+        for rid in sorted(wanted - regions.keys()):
+            regions[rid] = self._new_region_state()
+            logging.info(f"➕ Додано новий регіон {rid} у стан")
+        for rid in sorted(regions.keys() - wanted):
+            del regions[rid]
+            logging.info(f"➖ Регіон {rid} прибрано зі стану")
+        return state
 
     def _save_state(self):
         try:
@@ -198,12 +260,19 @@ class AlertMonitor:
             for media in result.get("rows", []):
                 if media.get("name") == filename:
                     return media.get("durations", "00:00:00")
-        logging.warning("⚠️ Не вдалося отримати тривалість файлу, повертається 00:00:00")
+        logging.warning(f"⚠️ Не вдалося отримати тривалість файлу '{filepath}'")
         return "00:00:00"
 
     def durations_to_seconds(self, duration_str: str) -> int:
-        h, m, s = map(int, duration_str.split(":"))
-        return h*3600 + m*60 + s + 1
+        try:
+            h, m, s = map(int, str(duration_str).split(":"))
+            total = h*3600 + m*60 + s
+        except (ValueError, TypeError):
+            total = 0
+        if total <= 0:
+            logging.warning(f"⚠️ Невідома тривалість файлу ('{duration_str}'), використовується {FALLBACK_AUDIO_DURATION} с")
+            total = FALLBACK_AUDIO_DURATION
+        return total + 1
 
     async def get_online_terminals(self) -> list:
         payload = {
@@ -266,7 +335,7 @@ class AlertMonitor:
         # Видаляємо таску завжди
         del_payload = {"taskCommand": "deltaskinfo", "taskId": task_id}
         del_result = await self._spon_request("/php/exetaskcmd.php", del_payload)
-        if del_result and del_result.get("res") == 1:
+        if del_result and str(del_result.get("res")) == "1":
             logging.info(f"🗑️ Задача [{region_name}] видалена (ID: {task_id[:8]}...)")
             # print(f"🗑️ Задача [{region_name}] видалена (ID: {task_id[:8]}...)")
         else:
@@ -277,7 +346,7 @@ class AlertMonitor:
 
     async def handle_region_alert(self, region_data: Dict):
         region_id_str = str(region_data["region_id"])
-        self.state["regions"][region_id_str].update({
+        self.state["regions"].setdefault(region_id_str, self._new_region_state()).update({
             "alert_status": region_data["has_alert"],
             "last_update": region_data["last_update"],
             "active_task_id": None
@@ -361,7 +430,7 @@ class AlertMonitor:
                 logging.info(f"🔔 Перший запуск: оновлення статусу регіону {region_id} {result['region_name']}")
                 # print(f"🔔 Перший запуск: оновлення статусу регіону {region_id} без запуску тасок")
 
-            self.state["regions"][region_id_str].update({
+            self.state["regions"].setdefault(region_id_str, self._new_region_state()).update({
                 "alert_status": result["has_alert"],
                 "last_update": result["last_update"],
                 "active_task_id": None
