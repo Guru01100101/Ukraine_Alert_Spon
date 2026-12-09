@@ -24,7 +24,8 @@ REGION_IDS = json.loads(os.getenv("REGION_ID", "[23]"))
 SPON_IP = os.getenv("SPON_IP")
 SPON_USER = os.getenv("SPON_USER", "admin")
 SPON_PASSWORD = os.getenv("SPON_PASSWORD", "admin")  # Наразі не використовується
-FILE_ON = os.getenv("FILE_ON", "START_ALARM.mp3")
+FILE_YELLOW = os.getenv("FILE_YELLOW", "YELLOW_ALARM.mp3")
+FILE_RED = os.getenv("FILE_RED", "RED_ALARM.mp3")
 FILE_OFF = os.getenv("FILE_OFF", "END_ALARM.mp3")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "30"))
 LOG_MAX_LINES = int(os.getenv("LOG_MAX_LINES") or "1000")
@@ -32,6 +33,17 @@ LOG_BACKUP_COUNT = 2
 
 # Тривалість (сек), яка використовується, якщо SPON не повернув тривалість файлу
 FALLBACK_AUDIO_DURATION = 15
+
+# Рівні тривоги (від нижчого до вищого)
+LEVEL_NONE, LEVEL_YELLOW, LEVEL_RED = "none", "yellow", "red"
+LEVEL_RANK = {LEVEL_NONE: 0, LEVEL_YELLOW: 1, LEVEL_RED: 2}
+LEVEL_TEXT = {LEVEL_NONE: "✅ Спокійно", LEVEL_YELLOW: "🟡 ЖОВТА тривога", LEVEL_RED: "🔴 ЧЕРВОНА тривога"}
+# Що програвати при переході на рівень: (файл, назва для задачі/логів)
+ANNOUNCEMENTS = {
+    LEVEL_YELLOW: (FILE_YELLOW, "Жовта тривога"),
+    LEVEL_RED: (FILE_RED, "Червона тривога"),
+    LEVEL_NONE: (FILE_OFF, "Відбій"),
+}
 
 ALERT_API_URL = "https://api.ukrainealarm.com/api/v3"
 SPON_BASE_URL = f"http://{SPON_IP}"
@@ -131,13 +143,23 @@ class AlertMonitor:
         self.session: Optional[aiohttp.ClientSession] = None
         self.uploaded_files: Set[str] = set()
 
+        # Фоновий програвач оголошень (див. announce / _player)
+        self._player_task: Optional[asyncio.Task] = None
+        self._pending_level: Optional[str] = None
+        self._playing_level: Optional[str] = None
+        self._wake = asyncio.Event()
+        self._interrupt = asyncio.Event()
+        self._stopping = False
+
     def _load_state(self) -> Dict:
         if STATE_FILE.exists():
             try:
                 with open(STATE_FILE, "r", encoding="utf-8") as f:
                     state = json.load(f)
-                    if "main_trigger" not in state:
-                        state["main_trigger"] = False
+                    # Міграція зі старого формату (main_trigger: bool) — рівень невідомий, тож вважаємо червоним
+                    legacy_trigger = state.pop("main_trigger", False)
+                    if state.get("alert_level") not in LEVEL_RANK:
+                        state["alert_level"] = LEVEL_RED if legacy_trigger else LEVEL_NONE
                     return self._sync_regions(state)
             except Exception as e:
                 logging.warning(f"⚠️ Помилка читання файлу стану: {e}. Ініціалізація нового стану.")
@@ -146,12 +168,12 @@ class AlertMonitor:
             "last_action_index": 0,
             "regions": {str(region_id): self._new_region_state() for region_id in REGION_IDS},
             "first_run": True,
-            "main_trigger": False
+            "alert_level": LEVEL_NONE
         }
 
     @staticmethod
     def _new_region_state() -> Dict:
-        return {"alert_status": False, "last_update": None, "active_task_id": None}
+        return {"alert_status": False, "alert_level": LEVEL_NONE, "last_update": None, "active_task_id": None}
 
     def _sync_regions(self, state: Dict) -> Dict:
         """Узгоджує регіони у збереженому стані зі списком REGION_ID з .env."""
@@ -163,7 +185,23 @@ class AlertMonitor:
         for rid in sorted(regions.keys() - wanted):
             del regions[rid]
             logging.info(f"➖ Регіон {rid} прибрано зі стану")
+        for region in regions.values():
+            if region.get("alert_level") not in LEVEL_RANK:
+                # старий формат стану: рівня не було, вважаємо тривогу червоною
+                region["alert_level"] = LEVEL_RED if region.get("alert_status") else LEVEL_NONE
         return state
+
+    @staticmethod
+    def _alerts_level(active_alerts: Optional[list]) -> str:
+        """Рівень тривоги регіону за activeAlerts: червона, якщо є хоч одна червона;
+        жовта — якщо всі тривоги жовті. Тривога без рівня або з невідомим рівнем вважається червоною."""
+        level = LEVEL_NONE
+        for alert in active_alerts or []:
+            levels = {str(x.get("alertLevel", "")).lower() for x in (alert.get("activeAlertLevels") or [])}
+            alert_level = LEVEL_YELLOW if levels == {LEVEL_YELLOW} else LEVEL_RED
+            if LEVEL_RANK[alert_level] > LEVEL_RANK[level]:
+                level = alert_level
+        return level
 
     def _save_state(self):
         try:
@@ -286,7 +324,10 @@ class AlertMonitor:
         logging.warning("⚠️ Не вдалося отримати список онлайн терміналів")
         return []
 
-    async def run_task(self, audio_file: str, region_name: str = "") -> Optional[str]:
+    async def run_task(self, audio_file: str, region_name: str = "",
+                       interrupt: Optional[asyncio.Event] = None) -> Optional[str]:
+        """Створює задачу SPON, запускає її, чекає завершення програвання і видаляє задачу.
+        Якщо передано interrupt і його встановлено — очікування переривається і задача видаляється одразу."""
         if not await self.ensure_file_on_server(audio_file):
             logging.error(f"❌ Неможливо створити задачу - файл {audio_file} недоступний.")
             # print(f"❌ Неможливо створити задачу - файл {audio_file} недоступний.")
@@ -295,6 +336,10 @@ class AlertMonitor:
         task_name = f"AutoAlert_{region_name}_{datetime.now():%H%M%S}"
         terminals = await self.get_online_terminals()
         terminals_str = "<".join(terminals) if terminals else "1"
+
+        if interrupt and interrupt.is_set():
+            logging.info(f"⏭️ [{region_name}] скасовано ще до створення задачі")
+            return None
 
         task_data = {
             "taskname": task_name,
@@ -327,7 +372,14 @@ class AlertMonitor:
             duration_sec = self.durations_to_seconds(duration_str)
             logging.info(f"⏳ Очікуємо завершення задачі {duration_sec + 1} секунд")
             # print(f"⏳ Очікуємо завершення задачі {duration_sec + 1} секунд")
-            await asyncio.sleep(duration_sec + 1)
+            if interrupt is None:
+                await asyncio.sleep(duration_sec + 1)
+            else:
+                try:
+                    await asyncio.wait_for(interrupt.wait(), timeout=duration_sec + 1)
+                    logging.info(f"⏹️ [{region_name}] перервано до завершення, зупиняємо задачу")
+                except asyncio.TimeoutError:
+                    pass
         else:
             logging.warning(f"⚠️ Задача створена (ID: {task_id[:8]}...), але не запущена: {run_result}")
             # print(f"⚠️ Задача створена (ID: {task_id[:8]}...), але не запущена: {run_result}")
@@ -343,6 +395,53 @@ class AlertMonitor:
             # print(f"⚠️ Не вдалося видалити задачу: {del_result}")
 
         return task_id
+
+    def announce(self, level: str):
+        """Ставить у чергу оголошення для рівня. Діє правило «останній стан перемагає»:
+        якщо щось грає, нове оголошення прозвучить після нього. Червона тривога перебиває
+        все, що грає зараз і не є червоною (жовту тривогу або відбій)."""
+        self._pending_level = level
+        if level == LEVEL_RED and self._playing_level not in (None, LEVEL_RED):
+            logging.info(f"⚡ Червона тривога перебиває: {ANNOUNCEMENTS[self._playing_level][1]}")
+            self._interrupt.set()
+        self._wake.set()
+
+    async def _player(self):
+        while not self._stopping:
+            await self._wake.wait()
+            self._wake.clear()
+            level, self._pending_level = self._pending_level, None
+            if level is None or self._stopping:
+                continue
+            audio_file, label = ANNOUNCEMENTS[level]
+            self._interrupt.clear()
+            self._playing_level = level
+            try:
+                await self.run_task(audio_file, label, interrupt=self._interrupt)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logging.exception(f"❌ Помилка під час програвання: {label}")
+            finally:
+                self._playing_level = None
+
+    def _start_player(self):
+        if self._player_task is None or self._player_task.done():
+            self._stopping = False
+            self._player_task = asyncio.create_task(self._player())
+
+    async def _stop_player(self, timeout: float = 15):
+        """Зупиняє програвач: перериває поточне оголошення і чекає, поки задачу SPON буде видалено."""
+        if self._player_task is None or self._player_task.done():
+            return
+        self._stopping = True
+        self._pending_level = None
+        self._interrupt.set()
+        self._wake.set()
+        try:
+            await asyncio.wait_for(self._player_task, timeout=timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            self._player_task.cancel()
 
     async def handle_region_alert(self, region_data: Dict):
         region_id_str = str(region_data["region_id"])
@@ -384,15 +483,14 @@ class AlertMonitor:
                     return None
 
                 region_data = data[0]
-                status_icon = "🚨" if bool(region_data.get("activeAlerts")) else "✅"
-                status_text = "ТРИВОГА" if bool(region_data.get("activeAlerts")) else "Спокійно"
-                logging.info(f"{status_icon} {region_data.get('regionName', 'Невідомо')}: {status_text}")
-                # print(f"{status_icon} {region_data.get('regionName', 'Невідомо')}: {status_text}")
+                alert_level = self._alerts_level(region_data.get("activeAlerts"))
+                logging.info(f"{LEVEL_TEXT[alert_level]} — {region_data.get('regionName', 'Невідомо')}")
 
                 return {
                     "region_id": region_id,
                     "region_name": region_data.get("regionName", "Невідомо"),
-                    "has_alert": bool(region_data.get("activeAlerts")),
+                    "has_alert": alert_level != LEVEL_NONE,
+                    "alert_level": alert_level,
                     "last_update": region_data.get("lastUpdate"),
                     "active_alerts": region_data.get("activeAlerts", [])
                 }
@@ -404,48 +502,45 @@ class AlertMonitor:
 
     async def check_all_regions(self) -> bool:
         logging.info(f"🔍 Перевірка статусу регіонів ({datetime.now():%H:%M:%S}):")
-        # print(f"\n🔍 Перевірка статусу регіонів ({datetime.now():%H:%M:%S}):")
         changes_detected = False
-        any_alert = False
 
         for i, region_id in enumerate(REGION_IDS):
             if i > 0:
                 await asyncio.sleep(2)
             result = await self.check_region_status(region_id)
             if result is None:
+                # Регіон не відповів — лишаємо його попередній рівень у стані
                 continue
             region_id_str = str(region_id)
-            old_status = self.state["regions"].get(region_id_str, {}).get("alert_status", False)
+            region_state = self.state["regions"].setdefault(region_id_str, self._new_region_state())
+            old_level = region_state.get("alert_level", LEVEL_NONE)
 
-            if self.state["first_run"] is False and old_status != result["has_alert"]:
+            if self.state["first_run"] is False and old_level != result["alert_level"]:
                 changes_detected = True
                 logging.info(f"🔔 ЗМІНА СТАТУСУ: Region {region_id} {result['region_name']}")
-                # print(f"\n🔔 ЗМІНА СТАТУСУ: Region {region_id} {result['region_name']}")
-                logging.info(f"   Статус: {'ТРИВОГА' if result['has_alert'] else 'ВІДБІЙ'}")
+                logging.info(f"   Статус: {LEVEL_TEXT[old_level]} → {LEVEL_TEXT[result['alert_level']]}")
                 logging.info(f"   Оновлено: {result['last_update']}")
-                # print(f"   Статус: {'ТРИВОГА' if result['has_alert'] else 'ВІДБІЙ'}")
-                # print(f"   Оновлено: {result['last_update']}")
             elif self.state["first_run"]:
                 # На першому запуску не тригерити зміни статусу
                 logging.info(f"🔔 Перший запуск: оновлення статусу регіону {region_id} {result['region_name']}")
-                # print(f"🔔 Перший запуск: оновлення статусу регіону {region_id} без запуску тасок")
 
-            self.state["regions"].setdefault(region_id_str, self._new_region_state()).update({
+            region_state.update({
                 "alert_status": result["has_alert"],
+                "alert_level": result["alert_level"],
                 "last_update": result["last_update"],
                 "active_task_id": None
             })
 
-            if result["has_alert"]:
-                any_alert = True
+        # Загальний рівень — найвищий серед відстежуваних регіонів
+        previous_level = self.state.get("alert_level", LEVEL_NONE)
+        new_level = max(
+            (r.get("alert_level", LEVEL_NONE) for r in self.state["regions"].values()),
+            key=LEVEL_RANK.__getitem__, default=LEVEL_NONE,
+        )
+        self.state["alert_level"] = new_level
 
-        # поновлюємо main_trigger
-        previous_main = self.state.get("main_trigger", False)
-        self.state["main_trigger"] = any_alert
-
-        if previous_main != any_alert:
-            logging.info(f"🔄 Головний тригер оновлено: {any_alert}")
-            # print(f"\n🔄 Головний тригер оновлено: {any_alert}")
+        if previous_level != new_level:
+            logging.info(f"🔄 Загальний рівень тривоги: {LEVEL_TEXT[previous_level]} → {LEVEL_TEXT[new_level]}")
 
         return changes_detected
 
@@ -453,33 +548,24 @@ class AlertMonitor:
         logging.info("🚀 Запуск моніторингу повітряних тривог...")
         logging.info(f"📍 Відстежувані регіони: {REGION_IDS}")
         logging.info("ℹ️ Запити до API виконуються послідовно з затримкою для уникнення rate limiting")
-        # print("🚀 Запуск моніторингу повітряних тривог...")
-        # print(f"📍 Відстежувані регіони: {REGION_IDS}")
-        # print("ℹ️ Запити до API виконуються послідовно з затримкою для уникнення rate limiting")
-
-        for filename in [FILE_ON, FILE_OFF]:
-            await self.ensure_file_on_server(filename)
-
-        logging.info("✅ Перевірка файлів завершена")
-        # print("✅ Перевірка файлів завершена\n")
-
-        last_main_trigger = self.state.get("main_trigger", False)
-
-        if self.state["first_run"]:
-            # Перший запуск: оновлюємо статус, потім запускаємо одну глобальну таску
-            await self.check_all_regions()
-            if self.state.get("main_trigger"):
-                logging.info("🚨 Перший запуск: головний тригер активний, запускаємо тривогу")
-                # print("🚨 Перший запуск: головний тригер активний, запускаємо тривогу")
-                await self.run_task(FILE_ON, "Глобальна тривога")
-            else:
-                logging.info("✅ Перший запуск: головний тригер неактивний, запускаємо відбій")
-                # print("✅ Перший запуск: головний тригер неактивний, запускаємо відбій")
-                await self.run_task(FILE_OFF, "Глобальний відбій")
-            self.state["first_run"] = False
-            self._save_state()
 
         try:
+            for filename in [FILE_YELLOW, FILE_RED, FILE_OFF]:
+                await self.ensure_file_on_server(filename)
+            logging.info("✅ Перевірка файлів завершена")
+
+            self._start_player()
+            last_level = self.state.get("alert_level", LEVEL_NONE)
+
+            if self.state["first_run"]:
+                # Перший запуск: оновлюємо статус і оголошуємо поточний рівень
+                await self.check_all_regions()
+                last_level = self.state.get("alert_level", LEVEL_NONE)
+                logging.info(f"🚀 Перший запуск: поточний рівень — {LEVEL_TEXT[last_level]}")
+                self.announce(last_level)
+                self.state["first_run"] = False
+                self._save_state()
+
             while True:
                 current_action_index = await self.check_alerts_status()
                 if current_action_index is None:
@@ -488,41 +574,31 @@ class AlertMonitor:
 
                 if current_action_index != self.state.get("last_action_index", 0):
                     logging.info(f"🔔 Виявлено зміну статусу тривог (index: {self.state.get('last_action_index', 0)} → {current_action_index})")
-                    # print(f"\n[{datetime.now():%Y.%m.%d - %H:%M:%S}] 🔔 Виявлено зміну статусу тривог (index: {self.state.get('last_action_index', 0)} → {current_action_index})")
                     changes = await self.check_all_regions()
                     if changes:
                         logging.info(f"✅ Зміни оброблено у {STATE_FILE}")
-                        # print(f"💾 Стан збережено в {STATE_FILE}")
 
                     self.state["last_action_index"] = current_action_index
                     self._save_state()
 
-                    new_main_trigger = self.state.get("main_trigger", False)
-                    if new_main_trigger != last_main_trigger:
-                        if new_main_trigger:
-                            logging.info("🚨 Головний тригер активувався — запускаємо тривогу")
-                            # print("🚨 Головний тригер активувався — запускаємо тривогу")
-                            await self.run_task(FILE_ON, "Глобальна тривога")
-                        else:
-                            logging.info("✅ Головний тригер деактивувався — запускаємо відбій")
-                            # print("✅ Головний тригер деактивувався — запускаємо відбій")
-                            await self.run_task(FILE_OFF, "Глобальний відбій")
-                        last_main_trigger = new_main_trigger
+                    new_level = self.state.get("alert_level", LEVEL_NONE)
+                    if new_level != last_level:
+                        logging.info(f"📢 Оголошення: {ANNOUNCEMENTS[new_level][1]}")
+                        self.announce(new_level)
+                        last_level = new_level
                 else:
                     print(f"[{datetime.now():%H:%M:%S}] ⏳ Моніторинг... (без змін, index: {current_action_index})", end="\r")
 
                 await asyncio.sleep(CHECK_INTERVAL)
         except asyncio.CancelledError:
             logging.info("⛔ Моніторинг скасовано")
-            # print("\n⛔ Моніторинг скасовано")
         except KeyboardInterrupt:
             logging.info("⛔ Зупинка моніторингу користувачем")
-            # print("\n\n⛔ Зупинка моніторингу...")
         finally:
+            await self._stop_player()
             if self.session and not self.session.closed:
                 await self.session.close()
             logging.info("👋 Моніторинг завершено")
-            # print("👋 Моніторинг завершено")
 
 async def main():
     monitor = AlertMonitor()

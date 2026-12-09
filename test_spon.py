@@ -9,8 +9,9 @@ load_dotenv()
 
 SPON_IP = os.getenv("SPON_IP", "10.123.0.228")
 SPON_USER = os.getenv("SPON_USER", "admin")
-FILE_ON = os.getenv("FILE_ON", "Оповіщення/Повітряна_тривога.mp3")
-FILE_OFF = os.getenv("FILE_OFF", "Оповіщення/Відбій_тривоги.mp3")
+FILE_YELLOW = os.getenv("FILE_YELLOW", "YELLOW_ALARM.mp3")
+FILE_RED = os.getenv("FILE_RED", "RED_ALARM.mp3")
+FILE_OFF = os.getenv("FILE_OFF", "END_ALARM.mp3")
 SPON_BASE_URL = f"http://{SPON_IP}"
 
 def format_spon_data(payload: dict) -> dict:
@@ -147,10 +148,31 @@ async def execute_task_flow(file_to_play):
 
         await delete_task(session, task_id)
 
+async def execute_interrupt_flow(interrupt_after: int):
+    """Як у main.py: жовта тривога перебивається червоною — задачу жовтої видаляємо, запускаємо червону."""
+    async with aiohttp.ClientSession() as session:
+        terminals = await get_online_terminals(session)
+        if not terminals:
+            print("❌ Не вдалося отримати онлайн термінали або їх немає")
+            return
+        print(f"📡 Знайдені онлайн термінали: {terminals}")
+
+        task_id = await create_task(session, terminals, FILE_YELLOW)
+        if not task_id:
+            return
+        if await run_task(session, task_id):
+            print(f"🟡 Жовта грає, через {interrupt_after} с її перебиває червона")
+            await asyncio.sleep(interrupt_after)
+        await delete_task(session, task_id)
+        print("❓ Перевірте: чи замовк звук жовтої тривоги одразу після видалення задачі?")
+    await execute_task_flow(FILE_RED)
+
 def print_menu():
     print("\nВиберіть дію:")
-    print("1 - Перевірка початку тривоги")
-    print("2 - Перевірка відбою тривоги")
+    print("1 - Перевірка жовтої тривоги")
+    print("2 - Перевірка червоної тривоги")
+    print("3 - Перевірка відбою тривоги")
+    print("4 - Перевірка переривання: жовта → червона")
     print("0 - Вихід")
 
 async def main():
@@ -158,11 +180,17 @@ async def main():
         print_menu()
         choice = input("Введіть номер дії: ").strip()
         if choice == "1":
-            print("🔔 Перевірка початку тривоги")
-            await execute_task_flow(FILE_ON)
+            print("🟡 Перевірка жовтої тривоги")
+            await execute_task_flow(FILE_YELLOW)
         elif choice == "2":
+            print("🔴 Перевірка червоної тривоги")
+            await execute_task_flow(FILE_RED)
+        elif choice == "3":
             print("🔕 Перевірка відбою тривоги")
             await execute_task_flow(FILE_OFF)
+        elif choice == "4":
+            raw = input("Через скільки секунд перебити жовту [5]: ").strip()
+            await execute_interrupt_flow(int(raw) if raw.isdigit() else 5)
         elif choice == "0":
             print("Вихід з програми.")
             break
