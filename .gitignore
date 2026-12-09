@@ -205,3 +205,8 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Ukraine_Alert_Spon runtime data
+data/
+log/
+alert_state.json
